@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import from_url as redis_from_url
 from sqlalchemy import text
 
+from app.api.v1.auth import router as auth_router
 from app.core.clamav import ping_clamav
 from app.core.config import get_settings
 from app.core.crypto import MasterKeyManager
@@ -168,6 +169,8 @@ def create_app() -> FastAPI:
             else "degraded"
         )
         return {"status": overall, "checks": checks}
+
+    app.include_router(auth_router)
 
     return app
 
