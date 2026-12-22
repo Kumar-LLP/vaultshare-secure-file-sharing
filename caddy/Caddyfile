@@ -1,0 +1,59 @@
+{
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+http://localhost {
+	redir https://localhost{uri} permanent
+}
+
+https://localhost {
+	tls internal
+
+	# Access logs with share/reset/verify token redaction
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>uri regexp `(/api/v1/public/links/|/s/|/verify-email/|/reset-password/)[^/?#]+` `${1}[REDACTED]`
+				request>headers>Cookie delete
+				request>headers>Authorization delete
+			}
+		}
+	}
+
+	# Security headers
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+
+	# Allow streaming uploads up to 55 MB (backend enforces exact 50 MB + quota)
+	request_body {
+		max_size 55MB
+	}
+
+	# Backend API proxy (flush_interval -1 for clean streaming downloads)
+	handle /api/* {
+		reverse_proxy backend:8000 {
+			flush_interval -1
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# Static React SPA served from built dist folder
+	handle {
+		root * /srv/frontend
+		try_files {path} /index.html
+		file_server
+		header Content-Security-Policy "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+	}
+}

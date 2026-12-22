@@ -1,0 +1,39 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+*_keyset.json
+
+# Runtime data (encrypted files, DB volumes, ClamAV DB)
+data/
+encrypted_storage/
+volumes/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+playwright-report/
+test-results/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
