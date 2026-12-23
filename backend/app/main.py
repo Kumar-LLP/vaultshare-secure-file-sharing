@@ -2,22 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import from_url as redis_from_url
-from sqlalchemy import text
+from sqlalchemy import select, text
 
+from app.api.v1.admin import router as admin_router
+from app.api.v1.audit import router as audit_router
 from app.api.v1.auth import router as auth_router
+from app.api.v1.files import _permanently_delete_file
+from app.api.v1.files import router as files_router
+from app.api.v1.links import router as links_router
+from app.api.v1.notifications import router as notifications_router
+from app.api.v1.teams import router as teams_router
 from app.core.clamav import ping_clamav
 from app.core.config import get_settings
 from app.core.crypto import MasterKeyManager
 from app.db.session import async_session_maker, engine
+from app.models import FileRecord, FileStatus
 
 settings = get_settings()
 logging.basicConfig(
@@ -36,6 +46,34 @@ def redact_path(path: str) -> str:
     return _SENSITIVE_PATH_RE.sub(r"\1[REDACTED]", path)
 
 
+async def _trash_purge_loop() -> None:
+    """Background task that permanently deletes expired trashed files every hour."""
+    while True:
+        try:
+            await asyncio.sleep(3600)
+            now = datetime.now(timezone.utc)
+            async with async_session_maker() as db:
+                expired = (
+                    await db.execute(
+                        select(FileRecord).where(
+                            FileRecord.status == FileStatus.AVAILABLE,
+                            FileRecord.trashed_at.is_not(None),
+                            FileRecord.purge_after.is_not(None),
+                            FileRecord.purge_after <= now,
+                        )
+                    )
+                ).scalars().all()
+                for f in expired:
+                    await _permanently_delete_file(db, settings, f)
+                if expired:
+                    await db.commit()
+                    logger.info("Auto-purged %d expired trashed file(s).", len(expired))
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning("Trash purge loop error: %s", type(exc).__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.encrypted_storage_dir.mkdir(parents=True, exist_ok=True)
@@ -43,6 +81,7 @@ async def lifespan(app: FastAPI):
         settings.master_key_file, settings.master_key_json
     )
     app.state.redis = redis_from_url(settings.redis_url, decode_responses=True)
+    purge_task = asyncio.create_task(_trash_purge_loop())
     logger.info(
         "VaultShare started (env=%s, kek_primary_id=%s, clamav=%s)",
         settings.environment,
@@ -52,6 +91,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        purge_task.cancel()
         await app.state.redis.aclose()
         await engine.dispose()
 
@@ -59,7 +99,7 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
-        version="0.2.0",
+        version="0.6.0",
         description="Zero-plaintext-on-disk, RBAC-enforced, encrypted file sharing platform.",
         docs_url="/api/docs" if settings.environment != "production" else None,
         redoc_url="/api/redoc" if settings.environment != "production" else None,
@@ -122,8 +162,6 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/health/deep", tags=["Health"])
     async def health_deep(request: Request) -> dict:
         checks: dict[str, str] = {}
-
-        # PostgreSQL check
         try:
             async with async_session_maker() as db:
                 await db.execute(text("SELECT 1"))
@@ -131,31 +169,26 @@ def create_app() -> FastAPI:
         except Exception:
             checks["postgres"] = "error"
 
-        # Redis check
         try:
             pong = await request.app.state.redis.ping()
             checks["redis"] = "ok" if pong else "error"
         except Exception:
             checks["redis"] = "error"
 
-        # Master key check
         try:
             mk: MasterKeyManager = request.app.state.master_key
-            sample_aad = b"health-check"
-            ct = mk.encrypt_bytes(b"ok", sample_aad)
-            pt = mk.decrypt_bytes(ct, sample_aad)
+            ct = mk.encrypt_bytes(b"ok", b"health-check")
+            pt = mk.decrypt_bytes(ct, b"health-check")
             checks["master_key"] = "ok" if pt == b"ok" else "error"
         except Exception:
             checks["master_key"] = "error"
 
-        # Storage directory check
         try:
             d = settings.encrypted_storage_dir
             checks["storage"] = "ok" if d.exists() and d.is_dir() else "error"
         except Exception:
             checks["storage"] = "error"
 
-        # ClamAV check
         if settings.clamav_enabled:
             alive = await ping_clamav(settings.clamav_host, settings.clamav_port)
             checks["clamav"] = "ok" if alive else "starting_or_unavailable"
@@ -171,6 +204,12 @@ def create_app() -> FastAPI:
         return {"status": overall, "checks": checks}
 
     app.include_router(auth_router)
+    app.include_router(admin_router)
+    app.include_router(teams_router)
+    app.include_router(audit_router)
+    app.include_router(notifications_router)
+    app.include_router(files_router)
+    app.include_router(links_router)
 
     return app
 

@@ -17,10 +17,15 @@ from pathlib import Path
 from sqlalchemy import select, text
 
 from app.core.config import get_settings
-from app.core.crypto import MasterKeyManager, generate_master_keyset_json, write_secret_file
+from app.core.crypto import (
+    MasterKeyManager,
+    generate_master_keyset_json,
+    rotate_keyset_json,
+    write_secret_file,
+)
 from app.core.security import hash_password, validate_password_policy
 from app.db.session import async_session_maker
-from app.models import User, UserRole
+from app.models import FileRecord, FileVersion, Folder, User, UserRole
 from app.services.audit import record_audit, verify_audit_chain
 
 
@@ -139,6 +144,64 @@ def cmd_verify_audit_log(_: argparse.Namespace) -> int:
     return asyncio.run(_verify_audit_log())
 
 
+async def _rotate_master_key(key_file: Path, new_key_out: Path | None) -> int:
+    old_json = key_file.read_text(encoding="utf-8").strip()
+    new_json, new_kid = rotate_keyset_json(old_json)
+    new_mk = MasterKeyManager(new_json)
+
+    rewrapped = {"deks": 0, "filenames": 0, "folders": 0, "totp_secrets": 0}
+    async with async_session_maker() as db:
+        for ver in (await db.execute(select(FileVersion))).scalars().all():
+            aad = f"file-dek:{ver.file_id}:v{ver.version_number}".encode()
+            ver.encrypted_dek = new_mk.rewrap_bytes(ver.encrypted_dek, aad)
+            ver.kek_key_id = new_kid
+            rewrapped["deks"] += 1
+
+        for f in (await db.execute(select(FileRecord))).scalars().all():
+            aad = f"file-name:{f.id}".encode()
+            f.encrypted_filename = new_mk.rewrap_bytes(f.encrypted_filename, aad)
+            f.kek_key_id = new_kid
+            rewrapped["filenames"] += 1
+
+        for fld in (await db.execute(select(Folder))).scalars().all():
+            aad = f"folder-name:{fld.id}".encode()
+            fld.name_encrypted = new_mk.rewrap_bytes(fld.name_encrypted, aad)
+            fld.kek_key_id = new_kid
+            rewrapped["folders"] += 1
+
+        for u in (
+            await db.execute(select(User).where(User.totp_secret_encrypted.is_not(None)))
+        ).scalars().all():
+            aad = f"totp-secret:{u.id}".encode()
+            u.totp_secret_encrypted = new_mk.rewrap_bytes(u.totp_secret_encrypted, aad)
+            rewrapped["totp_secrets"] += 1
+
+        await record_audit(
+            db,
+            action="crypto.master_key_rotated",
+            result="success",
+            resource_type="master_key",
+            resource_id=str(new_kid),
+            details=rewrapped,
+        )
+        await db.commit()
+
+    out_path = new_key_out or key_file
+    write_secret_file(out_path, new_json)
+    print(f"Master key rotated to primary_key_id={new_kid}. Saved to {out_path}. Re-wrapped: {rewrapped}")
+    return 0
+
+
+def cmd_rotate_master_key(args: argparse.Namespace) -> int:
+    settings = get_settings()
+    key_file = Path(args.key_file) if args.key_file else settings.master_key_file
+    if not key_file or not key_file.exists():
+        print(f"Master key file not found: {key_file}", file=sys.stderr)
+        return 1
+    out_file = Path(args.output) if args.output else None
+    return asyncio.run(_rotate_master_key(key_file, out_file))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="vaultshare-cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -166,6 +229,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_aud = sub.add_parser("verify-audit-log", help="Verify the SHA-256 hash chain of audit logs")
     p_aud.set_defaults(func=cmd_verify_audit_log)
+
+    p_rot = sub.add_parser(
+        "rotate-master-key",
+        help="Add a new primary AES256_GCM key to the master keyset and re-wrap all DEKs/secrets",
+    )
+    p_rot.add_argument("--key-file", default=None, help="Path to existing master keyset JSON")
+    p_rot.add_argument("--output", default=None, help="Write rotated keyset to this path")
+    p_rot.set_defaults(func=cmd_rotate_master_key)
 
     return parser
 

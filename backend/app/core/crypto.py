@@ -61,14 +61,28 @@ def rotate_keyset_json(current_keyset_json: str) -> tuple[str, int]:
     and re-wrapped smoothly during key rotation.
     """
     register_tink()
-    handle = load_keyset_handle_from_json(current_keyset_json)
-    manager = tink.KeysetManager.from_keyset_handle(handle)
-    new_key_id = manager.add(aead.aead_key_templates.AES256_GCM)
-    manager.set_primary(new_key_id)
-    updated_handle = manager.keyset_handle()
-    buf = io.StringIO()
-    cleartext_keyset_handle.write(tink.JsonKeysetWriter(buf), updated_handle)
-    return buf.getvalue(), int(new_key_id)
+    current_obj = json.loads(current_keyset_json)
+    existing_ids = {int(k["keyId"]) for k in current_obj.get("key", [])}
+
+    # Generate a fresh Tink-managed AES256_GCM key entry with a non-colliding keyId
+    for _ in range(10):
+        fresh_handle = tink.new_keyset_handle(aead.aead_key_templates.AES256_GCM)
+        buf = io.StringIO()
+        cleartext_keyset_handle.write(tink.JsonKeysetWriter(buf), fresh_handle)
+        fresh_obj = json.loads(buf.getvalue())
+        new_key_id = int(fresh_obj["primaryKeyId"])
+        if new_key_id not in existing_ids:
+            break
+    else:
+        raise RuntimeError("Could not generate a non-colliding Tink key ID.")
+
+    current_obj.setdefault("key", []).extend(fresh_obj["key"])
+    current_obj["primaryKeyId"] = new_key_id
+    updated_json = json.dumps(current_obj, indent=2)
+
+    # Validate the resulting keyset loads cleanly into Tink
+    load_keyset_handle_from_json(updated_json)
+    return updated_json, new_key_id
 
 
 class MasterKeyManager:
