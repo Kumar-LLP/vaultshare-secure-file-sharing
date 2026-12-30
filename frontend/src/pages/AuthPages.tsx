@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { AlertCircle, CheckCircle2, FileKey2, Lock, ShieldCheck } from "lucide-react";
 import { ApiError, apiRequest, type User } from "../api/client";
@@ -35,6 +35,57 @@ const inputCls =
 const btnPrimary =
   "w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 px-4 py-2.5 text-sm font-semibold text-white transition-colors";
 
+function tokenFromInput(value: string, path: string) {
+  const raw = value.trim();
+  if (!raw.includes("://")) return raw;
+  const link = new URL(raw);
+  if (link.origin !== location.origin || link.pathname !== path || !link.searchParams.get("token")) {
+    throw new ApiError("Use the link for this VaultShare site or paste just the code.", 400);
+  }
+  return link.searchParams.get("token")!;
+}
+
+function InboxHelp() {
+  if (location.hostname !== "localhost") return null;
+  return (
+    <p className="text-xs leading-5 text-slate-600 dark:text-slate-300">
+      Local delivery uses <a className="underline text-emerald-600" href="http://127.0.0.1:8025" target="_blank" rel="noreferrer">Mailpit</a>.
+      {" "}Copy the link or token from the newest message and paste it here.
+    </p>
+  );
+}
+
+function ResendVerification() {
+  const [address, setAddress] = useState("");
+  const [sending, setSending] = useState(false);
+  const [notice, setNotice] = useState("");
+  async function resend(e: FormEvent) {
+    e.preventDefault();
+    setSending(true);
+    try {
+      const result = await apiRequest<{message: string}>("/api/v1/auth/resend-verification", {
+        method: "POST", body: {email: address},
+      });
+      setNotice(result.message);
+    } catch (err) {
+      setNotice(err instanceof ApiError ? err.message : "Could not request email. Please try again.");
+    } finally {
+      setSending(false);
+    }
+  }
+  return (
+    <details className="mt-5 border-t border-slate-200 pt-4 text-sm dark:border-slate-700">
+      <summary className="cursor-pointer font-medium">Need a new verification email?</summary>
+      <form className="mt-3 space-y-3" onSubmit={resend}>
+        <input type="email" autoComplete="email" aria-label="Account email" placeholder="Account email"
+          className={inputCls} value={address} onChange={e => setAddress(e.target.value)} required />
+        <button disabled={sending} className={btnPrimary}>{sending ? "Sending..." : "Resend verification"}</button>
+        <p role="status" className="text-xs">{notice}</p>
+      </form>
+    </details>
+  );
+}
+
 export function LoginPage() {
   const navigate = useNavigate();
   const { setUser } = useAuth();
@@ -42,6 +93,22 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const [retryAt, setRetryAt] = useState(0);
+  const [remaining, setRemaining] = useState(0);
+  useEffect(() => {
+    if (!retryAt) return;
+    const timer = window.setInterval(() => {
+      const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+      setRemaining(seconds);
+      if (!seconds) {
+        setRetryAt(0);
+        if (loading || remaining) return;
+    setError(null);
+      }
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [retryAt]);
 
   // MFA challenge states
   const [challengeToken, setChallengeToken] = useState<string | null>(null);
@@ -90,6 +157,10 @@ export function LoginPage() {
         setSetupSecret(s.secret);
       }
     } catch (err) {
+      if (err instanceof ApiError && err.status === 429 && err.retryAfter > 0) {
+        setRemaining(err.retryAfter);
+        setRetryAt(Date.now() + err.retryAfter * 1000);
+      }
       setError(err instanceof ApiError ? err.message : "Sign in failed.");
     } finally {
       setLoading(false);
@@ -278,10 +349,13 @@ export function LoginPage() {
             className={inputCls}
           />
         </div>
-        <button type="submit" disabled={loading} className={btnPrimary}>
-          {loading ? "Signing in..." : "Sign in"}
+        <button type="submit" disabled={loading || remaining > 0} className={btnPrimary}>
+          {remaining ? `Retry in ${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, "0")}` : loading ? "Signing in..." : "Sign in"}
         </button>
       </form>
+      <Link to="/verify-email" className="mt-4 block text-center text-sm font-medium text-emerald-600 dark:text-emerald-400">
+        Verify email or request a new link
+      </Link>
       <p className="mt-5 text-center text-xs text-slate-500 dark:text-slate-400">
         New to VaultShare?{" "}
         <Link to="/register" className="font-semibold text-emerald-600 dark:text-emerald-400 hover:underline">
@@ -329,9 +403,10 @@ export function RegisterPage() {
         <div className="space-y-4">
           <div className="flex items-start gap-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-700 dark:text-emerald-300">
             <CheckCircle2 className="h-4 w-4 shrink-0 mt-0.5" />
-            <span>{msg} In development, check Mailpit at http://localhost:8025.</span>
+            <span>{msg}</span>
           </div>
-          <Link to="/login" className={`${btnPrimary} block text-center`}>
+          <Link to="/verify-email" className={`${btnPrimary} block text-center`}>Verify email</Link>
+          <Link to="/login" className="block text-center text-sm">
             Return to Sign In
           </Link>
         </div>
@@ -378,7 +453,7 @@ export function VerifyEmailPage() {
     try {
       const res = await apiRequest<{ message: string }>("/api/v1/auth/verify-email", {
         method: "POST",
-        body: { token },
+        body: { token: tokenFromInput(token, "/verify-email") },
       });
       setMsg(res.message);
     } catch (err) {
@@ -406,10 +481,11 @@ export function VerifyEmailPage() {
         </div>
       ) : (
         <form onSubmit={onVerify} className="space-y-4">
+          <InboxHelp />
           <input
             value={token}
             onChange={(e) => setToken(e.target.value)}
-            placeholder="Paste verification token"
+            type="password" autoComplete="off" aria-label="Verification link or token" placeholder="Paste verification link or token"
             required
             className={inputCls}
           />
@@ -418,11 +494,14 @@ export function VerifyEmailPage() {
           </button>
         </form>
       )}
+      {!msg && <ResendVerification />}
+      {!msg && <Link to="/login" className="block text-center mt-5 text-sm">Back to sign in</Link>}
     </AuthCard>
   );
 }
 
 export function ForgotPasswordPage() {
+  const [error, setError] = useState("");
   const [email, setEmail] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -436,6 +515,8 @@ export function ForgotPasswordPage() {
         body: { email },
       });
       setMsg(res.message);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Could not request reset. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -448,10 +529,12 @@ export function ForgotPasswordPage() {
           <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-700 dark:text-emerald-300">
             {msg}
           </div>
+          <Link to="/reset-password" className="block text-center text-sm">Enter reset link or token</Link>
           <Link to="/login" className={`${btnPrimary} block text-center`}>Back to Sign In</Link>
         </div>
       ) : (
         <form onSubmit={onSubmit} className="space-y-4">
+          {error && <p role="alert" className="text-sm text-red-500">{error}</p>}
           <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Account email" required className={inputCls} />
           <button type="submit" disabled={loading} className={btnPrimary}>
             {loading ? "Sending..." : "Send Reset Link"}
@@ -477,7 +560,7 @@ export function ResetPasswordPage() {
     try {
       const res = await apiRequest<{ message: string }>("/api/v1/auth/reset-password", {
         method: "POST",
-        body: { token, new_password: newPassword },
+        body: { token: tokenFromInput(token, "/reset-password"), new_password: newPassword },
       });
       setMsg(res.message);
     } catch (err) {
@@ -503,7 +586,8 @@ export function ResetPasswordPage() {
         </div>
       ) : (
         <form onSubmit={onSubmit} className="space-y-4">
-          <input value={token} onChange={(e) => setToken(e.target.value)} placeholder="Reset token" required className={inputCls} />
+          <InboxHelp />
+          <input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} placeholder="Reset link or token" required className={inputCls} />
           <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} placeholder="New password (min 12 chars)" required minLength={12} className={inputCls} />
           <button type="submit" disabled={loading} className={btnPrimary}>
             {loading ? "Updating..." : "Reset Password"}

@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AuthContext, get_client_ip, get_current_auth, get_master_key, get_redis, require_roles
@@ -262,13 +262,7 @@ async def init_upload(
     except UnsafeFileError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    quota_remaining = auth.user.storage_quota_bytes - auth.user.storage_used_bytes
-    if payload.declared_size > quota_remaining:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail="Insufficient storage quota for this upload.",
-        )
-
+    quota_owner = auth.user
     if payload.replace_file_id:
         existing = (
             await db.execute(select(FileRecord).where(FileRecord.id == payload.replace_file_id))
@@ -283,6 +277,21 @@ async def init_upload(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot mix E2EE and server-encrypted versions on the same file.",
             )
+
+        quota_owner = await db.get(User, existing.owner_id)
+        if not quota_owner or not quota_owner.is_active:
+            raise HTTPException(status_code=403, detail="File owner is unavailable.")
+        if existing.is_e2ee:
+            raise HTTPException(status_code=400, detail="Upload browser-encrypted revisions as separate files.")
+        if existing.mime_type != mime_type:
+            raise HTTPException(status_code=400, detail="New versions must use the original file type.")
+
+    quota_remaining = quota_owner.storage_quota_bytes - quota_owner.storage_used_bytes
+    if payload.declared_size > quota_remaining:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Insufficient storage quota for this upload.",
+        )
 
     if payload.folder_id:
         folder = (
@@ -344,7 +353,8 @@ async def stream_upload(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Upload session belongs to another user.")
 
     # Consume upload session once
-    await redis.delete(f"upload:{upload_id}")
+    if not await redis.delete(f"upload:{upload_id}"):
+        raise HTTPException(status_code=404, detail="Upload session already consumed.")
 
     settings = get_settings()
     ip = get_client_ip(request)
@@ -352,7 +362,7 @@ async def stream_upload(
     replace_id = uuid.UUID(meta["replace_file_id"]) if meta["replace_file_id"] else None
 
     if replace_id:
-        file_rec = (await db.execute(select(FileRecord).where(FileRecord.id == replace_id))).scalar_one_or_none()
+        file_rec = (await db.execute(select(FileRecord).where(FileRecord.id == replace_id).with_for_update())).scalar_one_or_none()
         if file_rec is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
         access = await resolve_file_access(db, auth.user, file_rec)
@@ -372,7 +382,11 @@ async def stream_upload(
         next_version = 1
         target_file_id = uuid.uuid4()
 
-    quota_remaining = max(0, auth.user.storage_quota_bytes - auth.user.storage_used_bytes)
+    owner_id = file_rec.owner_id if file_rec else auth.user.id
+    owner = await db.get(User, owner_id)
+    if not owner or not owner.is_active:
+        raise HTTPException(status_code=403, detail="File owner is unavailable.")
+    quota_remaining = max(0, owner.storage_quota_bytes - owner.storage_used_bytes)
 
     try:
         enc_result = await stream_encrypt_and_scan(
@@ -409,6 +423,22 @@ async def stream_upload(
             )
         await db.commit()
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    # Reserve the actual streamed bytes in the same transaction as the version.
+    # Concurrent writers recheck the condition after the previous writer commits.
+    reserved = await db.scalar(
+        update(User)
+        .where(
+            User.id == owner_id, User.is_active.is_(True),
+            User.storage_used_bytes + enc_result.size_bytes <= User.storage_quota_bytes,
+        )
+        .values(storage_used_bytes=User.storage_used_bytes + enc_result.size_bytes)
+        .returning(User.id)
+    )
+    if reserved is None:
+        if not _safe_unlink(resolve_storage_path(settings.encrypted_storage_dir, enc_result.storage_key)):
+            raise BlobDeleteError()
+        raise HTTPException(status_code=413, detail="Insufficient storage quota for this upload.")
 
     ver_id = uuid.uuid4()
     if file_rec is None:
@@ -447,10 +477,6 @@ async def stream_upload(
         uploaded_by=auth.user.id,
     )
     db.add(version)
-
-    # Track storage quota against file owner
-    owner = (await db.execute(select(User).where(User.id == file_rec.owner_id))).scalar_one()
-    owner.storage_used_bytes += enc_result.size_bytes
 
     await record_audit(
         db,
@@ -494,12 +520,13 @@ async def storage_usage(
 ):
     rows = (
         await db.execute(
-            select(FileRecord.mime_type, func.sum(FileRecord.size_bytes), func.count(FileRecord.id))
+            select(FileVersion.mime_type, func.sum(FileVersion.size_bytes), func.count(FileVersion.id))
+            .join(FileRecord, FileRecord.id == FileVersion.file_id)
             .where(
                 FileRecord.owner_id == auth.user.id,
                 FileRecord.status == FileStatus.AVAILABLE,
             )
-            .group_by(FileRecord.mime_type)
+            .group_by(FileVersion.mime_type)
         )
     ).all()
     categories: dict[str, int] = {"Documents": 0, "Images": 0, "Media": 0, "Archives": 0, "Encrypted (E2EE)": 0, "Other": 0}
@@ -902,8 +929,16 @@ async def update_file_metadata(
     return {"id": str(file_rec.id), "filename": _decrypt_filename(mk, file_rec)}
 
 
+class BlobDeleteError(HTTPException):
+    def __init__(self):
+        super().__init__(status_code=503, detail="Deletion incomplete. Please retry.")
+
+
 async def _permanently_delete_file(db: AsyncSession, settings, file_rec: FileRecord) -> int:
     """Remove all encrypted blobs on disk, mark file deleted, and return reclaimed bytes."""
+    await db.refresh(file_rec, with_for_update=True)
+    if file_rec.status == FileStatus.DELETED:
+        return 0
     versions = (
         await db.execute(select(FileVersion).where(FileVersion.file_id == file_rec.id))
     ).scalars().all()
@@ -911,15 +946,17 @@ async def _permanently_delete_file(db: AsyncSession, settings, file_rec: FileRec
     for v in versions:
         try:
             p = resolve_storage_path(settings.encrypted_storage_dir, v.storage_key)
-            _safe_unlink(p)
-        except Exception:
-            pass
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise BlobDeleteError() from exc
+        if not _safe_unlink(p):
+            raise BlobDeleteError()
         reclaimed += v.size_bytes
     file_rec.status = FileStatus.DELETED
     file_rec.trashed_at = _utcnow()
-    owner = (await db.execute(select(User).where(User.id == file_rec.owner_id))).scalar_one_or_none()
-    if owner:
-        owner.storage_used_bytes = max(0, owner.storage_used_bytes - reclaimed)
+    await db.execute(
+        update(User).where(User.id == file_rec.owner_id)
+        .values(storage_used_bytes=func.greatest(0, User.storage_used_bytes - reclaimed))
+    )
     # Revoke active share links immediately
     for link in (
         await db.execute(select(ShareLink).where(ShareLink.file_id == file_rec.id, ShareLink.revoked_at.is_(None)))
@@ -941,7 +978,7 @@ async def empty_trash(
                 FileRecord.owner_id == auth.user.id,
                 FileRecord.status == FileStatus.AVAILABLE,
                 FileRecord.trashed_at.is_not(None),
-            )
+            ).order_by(FileRecord.id).with_for_update()
         )
     ).scalars().all()
     count = 0
@@ -969,7 +1006,7 @@ async def delete_file(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    file_rec = (await db.execute(select(FileRecord).where(FileRecord.id == file_id))).scalar_one_or_none()
+    file_rec = (await db.execute(select(FileRecord).where(FileRecord.id == file_id).with_for_update())).scalar_one_or_none()
     if file_rec is None or file_rec.status != FileStatus.AVAILABLE:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
     access = await resolve_file_access(db, auth.user, file_rec, allow_trashed_for_owner=True)
@@ -1016,7 +1053,7 @@ async def restore_file(
     auth: AuthContext = Depends(get_current_auth),
     db: AsyncSession = Depends(get_db),
 ):
-    file_rec = (await db.execute(select(FileRecord).where(FileRecord.id == file_id))).scalar_one_or_none()
+    file_rec = (await db.execute(select(FileRecord).where(FileRecord.id == file_id).with_for_update())).scalar_one_or_none()
     if file_rec is None or file_rec.status != FileStatus.AVAILABLE or file_rec.trashed_at is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trashed file not found.")
     if file_rec.owner_id != auth.user.id:
@@ -1105,6 +1142,11 @@ async def share_file(
     access = await resolve_file_access(db, auth.user, file_rec)
     if not access.can_share:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not permitted to share this file.")
+
+    if (payload.can_download and not access.can_download
+            or payload.can_edit and not access.can_edit
+            or payload.can_view and not access.can_view):
+        raise HTTPException(status_code=403, detail="You cannot grant permissions you do not have.")
 
     # Verify target exists
     target_users: list[User] = []
@@ -1212,6 +1254,8 @@ async def revoke_file_share(
     if perm is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Share permission not found.")
 
+    if not access.can_delete and perm.granted_by != auth.user.id:
+        raise HTTPException(status_code=403, detail="You can only revoke shares you created.")
     perm.revoked_at = _utcnow()
     await record_audit(
         db,

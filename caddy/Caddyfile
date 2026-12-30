@@ -18,7 +18,10 @@ https://localhost {
 		format filter {
 			wrap json
 			fields {
-				request>uri regexp `(/api/v1/public/links/|/s/|/verify-email/|/reset-password/)[^/?#]+` `${1}[REDACTED]`
+				request>uri delete
+				request>headers>Referer delete
+				request>headers>X-Csrf-Token delete
+				resp_headers>Set-Cookie delete
 				request>headers>Cookie delete
 				request>headers>Authorization delete
 			}
@@ -30,7 +33,7 @@ https://localhost {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
-		Referrer-Policy "strict-origin-when-cross-origin"
+		Referrer-Policy "no-referrer"
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
 	}

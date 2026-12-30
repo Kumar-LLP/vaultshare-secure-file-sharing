@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 
 from argon2 import PasswordHasher
@@ -80,6 +81,21 @@ def dummy_verify(password: str) -> None:
         _HASHER.verify(_DUMMY_HASH, password)
     except (VerifyMismatchError, InvalidHashError):
         pass
+
+
+async def hash_password_async(password: str) -> str:
+    """Argon2id hashing off the event loop (CPU-bound work runs in a worker thread)."""
+    return await asyncio.to_thread(hash_password, password)
+
+
+async def verify_password_async(password_hash: str, password: str) -> tuple[bool, bool]:
+    """Argon2id verification off the event loop so slow hashes never stall other requests."""
+    return await asyncio.to_thread(verify_password, password_hash, password)
+
+
+async def dummy_verify_async(password: str) -> None:
+    """Timing-equalization dummy verify off the event loop."""
+    await asyncio.to_thread(dummy_verify, password)
 
 
 def validate_password_policy(

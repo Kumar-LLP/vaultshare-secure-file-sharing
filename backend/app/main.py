@@ -18,7 +18,7 @@ from sqlalchemy import select, text
 from app.api.v1.admin import router as admin_router
 from app.api.v1.audit import router as audit_router
 from app.api.v1.auth import router as auth_router
-from app.api.v1.files import _permanently_delete_file
+from app.api.v1.files import BlobDeleteError, _permanently_delete_file
 from app.api.v1.files import router as files_router
 from app.api.v1.links import router as links_router
 from app.api.v1.notifications import router as notifications_router
@@ -36,14 +36,18 @@ logging.basicConfig(
 )
 logger = logging.getLogger("vaultshare")
 
-# Redact opaque share-link tokens and auth tokens from request paths before logging
+# Redact opaque share-link tokens and auth tokens from request paths/query strings before logging.
+# Covers both path-style tokens (/s/<token>, /api/v1/public/links/<token>) and query-style
+# tokens (/verify-email?token=..., /reset-password?token=...).
 _SENSITIVE_PATH_RE = re.compile(
     r"(/api/v1/public/links/|/s/|/verify-email/|/reset-password/)([^/?#]+)"
 )
+_QUERY_TOKEN_RE = re.compile(r"([?&](?:token|code|otp|key|password)=)[^&#\s]+", re.IGNORECASE)
 
 
 def redact_path(path: str) -> str:
-    return _SENSITIVE_PATH_RE.sub(r"\1[REDACTED]", path)
+    redacted = _SENSITIVE_PATH_RE.sub(r"\1[REDACTED]", path)
+    return _QUERY_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
 
 
 async def _trash_purge_loop() -> None:
@@ -60,14 +64,20 @@ async def _trash_purge_loop() -> None:
                             FileRecord.trashed_at.is_not(None),
                             FileRecord.purge_after.is_not(None),
                             FileRecord.purge_after <= now,
-                        )
+                        ).order_by(FileRecord.id).with_for_update(skip_locked=True)
                     )
                 ).scalars().all()
+                purged = 0
                 for f in expired:
-                    await _permanently_delete_file(db, settings, f)
+                    try:
+                        await _permanently_delete_file(db, settings, f)
+                        purged += 1
+                    except BlobDeleteError as exc:
+                        # Keep the file record for the next sweep so remaining blobs are retried.
+                        logger.warning("Trash purge deferred for file %s: %s", f.id, exc)
                 if expired:
                     await db.commit()
-                    logger.info("Auto-purged %d expired trashed file(s).", len(expired))
+                    logger.info("Auto-purged %d of %d expired trashed file(s).", purged, len(expired))
         except asyncio.CancelledError:
             break
         except Exception as exc:
@@ -111,6 +121,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=True,
+        expose_headers=["X-File-SHA256", "Retry-After", "X-Request-ID"],
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-CSRF-Token", "X-Upload-Id", "X-Requested-With"],
         max_age=600,
@@ -126,7 +137,8 @@ def create_app() -> FastAPI:
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
         response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
         if settings.cookie_secure:
             response.headers["Strict-Transport-Security"] = (

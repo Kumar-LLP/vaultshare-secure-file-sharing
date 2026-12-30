@@ -278,6 +278,34 @@ async def test_rbac_permission_matrix_and_anti_idor(cleanup_users: list[uuid.UUI
         assert r_rev.status_code == 200
         assert (await ac.get(f"/api/v1/files/{alice_file_id}/download", cookies=viewer_c)).status_code == 403
 
+        # Delegated links follow the creator's current file permissions.
+        shares = f"/api/v1/files/{alice_file_id}/shares"
+        grant = await ac.post(
+            shares, cookies=alice_c, headers={"X-CSRF-Token": alice_csrf},
+            json={"subject_type": "user", "subject_id": str(mgr1.id), "can_share": True},
+        )
+        assert grant.status_code == 201
+        manager_headers = {"X-CSRF-Token": mgr1_csrf}
+        excess = await ac.post(
+            shares, cookies=mgr1_c, headers=manager_headers,
+            json={"subject_type": "user", "subject_id": str(mgr2.id), "can_edit": True},
+        )
+        assert excess.status_code == 403
+        delegated = await ac.post(
+            "/api/v1/links", cookies=mgr1_c, headers=manager_headers, json={"file_id": alice_file_id},
+        )
+        assert delegated.status_code == 201
+        public = f"/api/v1/public/links/{delegated.json()['token']}"
+        assert (await ac.get(public)).status_code == 200
+        revoked = await ac.delete(
+            f"{shares}/{grant.json()['id']}", cookies=alice_c, headers={"X-CSRF-Token": alice_csrf},
+        )
+        assert revoked.status_code == 200
+        assert (await ac.get(public)).status_code == 410
+        assert (await ac.post(f"{public}/download", json={})).status_code == 410
+        listing = await ac.get("/api/v1/links", cookies=mgr1_c)
+        assert listing.json()[0]["is_unavailable"] is True
+
         # ---- 8. SQL injection harmless in search + CSV export headers ----
         r_sqli = await ac.get(
             "/api/v1/files?scope=mine&q=' OR 1=1 --", cookies=alice_c
@@ -457,9 +485,12 @@ async def test_temporary_links_expiry_password_otp_revoke_and_race_condition(
         em_tok = r_em.json()["token"]
         await ac.post(f"/api/v1/public/links/{em_tok}/request-otp", json={"email": recip_email})
         otp = await _fetch_mail_otp(recip_email)
-        assert (await ac.post(f"/api/v1/public/links/{em_tok}/download", json={"email_otp": "000000"})).status_code == 401
-        ok_em = await ac.post(f"/api/v1/public/links/{em_tok}/download", json={"email_otp": otp})
-        assert ok_em.status_code == 200
+        assert (await ac.post(f"/api/v1/public/links/{em_tok}/download", json={"email_otp": "invalid"})).status_code == 401
+        attempts = await asyncio.gather(*[
+            ac.post(f"/api/v1/public/links/{em_tok}/download", json={"email_otp": otp})
+            for _ in range(3)
+        ])
+        assert sorted(r.status_code for r in attempts) == [200, 401, 401]
 
         # 5. Revoked link fails immediately
         r_rev_l = await ac.post(
@@ -493,3 +524,54 @@ async def test_temporary_links_expiry_password_otp_revoke_and_race_condition(
         async with async_session_maker() as db:
             chain = await verify_audit_chain(db)
             assert chain["valid"] is True, f"Audit chain broken: {chain}"
+
+
+@pytest.mark.asyncio
+async def test_versions_quota_and_trash_lifecycle(cleanup_users):
+    owner, cookies, csrf = await _create_and_login(UserRole.USER, "versions")
+    cleanup_users.append(owner.id)
+    headers = {"X-CSRF-Token": csrf}
+    async with httpx.AsyncClient(base_url=BASE_URL, cookies=cookies, headers=headers) as ac:
+        first = b"original text document"
+        second = b"second version of this document"
+        result, fid = await _upload_file(ac, cookies, csrf, "versions.txt", first)
+        assert result.status_code == 201
+        path = f"/api/v1/files/{fid}"
+        init = await ac.post("/api/v1/files/init", json={
+            "filename": "versions.txt", "declared_size": len(second), "replace_file_id": fid,
+        })
+        assert init.status_code == 201
+        stream = init.json()["stream_url"]
+        assert (await ac.put(stream, content=second)).status_code == 201
+        assert (await ac.put(stream, content=second)).status_code == 404
+        assert (await ac.get(path + "/download?version=1")).content == first
+        assert (await ac.get(path + "/download")).content == second
+        usage = (await ac.get("/api/v1/files/storage-usage")).json()
+        assert usage["used_bytes"] == len(first) + len(second)
+        assert sum(c["bytes"] for c in usage["categories"]) == usage["used_bytes"]
+        assert (await ac.delete(path)).status_code == 200
+        assert (await ac.get(path + "/download")).status_code in (403, 404)
+        assert (await ac.post(path + "/restore")).status_code == 200
+        assert (await ac.get(path + "/download")).content == second
+        assert (await ac.delete(path)).status_code == 200
+        assert (await ac.delete("/api/v1/files/trash/empty")).status_code == 200
+        assert (await ac.get("/api/v1/files/storage-usage")).json()["used_bytes"] == 0
+
+
+@pytest.mark.asyncio
+async def test_parallel_uploads_respect_quota(cleanup_users):
+    user, cookies, csrf = await _create_and_login(UserRole.USER, "parallel")
+    cleanup_users.append(user.id)
+    body = b"only one upload should fit"
+    async with async_session_maker() as db:
+        await db.execute(update(User).where(User.id == user.id).values(storage_quota_bytes=len(body)))
+        await db.commit()
+    async with httpx.AsyncClient(base_url=BASE_URL, cookies=cookies, headers={"X-CSRF-Token": csrf}) as ac:
+        urls = []
+        for i in range(3):
+            init = await ac.post("/api/v1/files/init", json={"filename": f"parallel{i}.txt", "declared_size": len(body)})
+            assert init.status_code == 201
+            urls.append(init.json()["stream_url"])
+        responses = await asyncio.gather(*(ac.put(url, content=body) for url in urls))
+        assert sorted(r.status_code for r in responses) == [201, 413, 413]
+        assert len((await ac.get("/api/v1/files")).json()) == 1

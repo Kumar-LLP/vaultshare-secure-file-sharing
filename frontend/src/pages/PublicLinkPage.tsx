@@ -1,5 +1,6 @@
+import { verifiedDownload } from "../lib/download";
 import { useEffect, useState, type FormEvent } from "react";
-import { useParams } from "react-router-dom";
+import { Link, useParams } from "react-router-dom";
 import { AlertCircle, Clock, Download, FileKey2, Lock, Mail, ShieldCheck } from "lucide-react";
 import { ApiError, apiRequest } from "../api/client";
 import { ThemeToggle } from "../components/ThemeToggle";
@@ -77,22 +78,19 @@ export function PublicLinkPage() {
         throw new Error(msg);
       }
 
-      const blob = await res.blob();
-      const sha = res.headers.get("X-File-SHA256");
+      const { blob, sha } = await verifiedDownload(res);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = info.filename;
+      a.download = info.is_e2ee ? `${info.filename}.enc` : info.filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
 
-      setDownloadedMsg(
-        sha
-          ? `Integrity verified (SHA-256: ${sha.slice(0, 16)}…). Download started.`
-          : "Download started."
-      );
+      setPassword("");
+      setOtp("");
+      setDownloadedMsg(`Integrity verified (SHA-256: ${sha.slice(0, 16)}...). Download started.`);
       if (info.remaining_downloads !== null) {
         setInfo({ ...info, remaining_downloads: Math.max(0, info.remaining_downloads - 1) });
       }
@@ -152,7 +150,7 @@ export function PublicLinkPage() {
               )}
               {info.is_e2ee && (
                 <div className="text-[11px] text-amber-600 dark:text-amber-400">
-                  This file is browser end-to-end encrypted (ciphertext will download).
+                  Download the encrypted file, then <Link className="underline" to="/decrypt" target="_blank" rel="noreferrer">decrypt it locally</Link> with the sender’s key and IV.
                 </div>
               )}
             </div>
@@ -200,6 +198,7 @@ export function PublicLinkPage() {
                 )}
                 <input
                   type="text"
+                  inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6}
                   placeholder="6-digit email code"
                   value={otp}
                   onChange={(e) => setOtp(e.target.value)}
@@ -219,6 +218,7 @@ export function PublicLinkPage() {
             </button>
           </form>
         )}
+        {!info && !loading && <Link className="text-sm underline" to="/decrypt">Decrypt an existing download</Link>}
       </div>
     </div>
   );

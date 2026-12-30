@@ -306,7 +306,7 @@ async def verify_email(
             select(AuthToken).where(
                 AuthToken.token_hash == token_h,
                 AuthToken.purpose == AuthTokenPurpose.VERIFY_EMAIL,
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
 
@@ -393,8 +393,8 @@ async def login(
         error_detail="Too many login attempts. Please wait and try again.",
     )
 
+    user = (await db.execute(select(User).where(User.email == email).with_for_update())).scalar_one_or_none()
     now = _utcnow()
-    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
 
     if user is None:
         dummy_verify(payload.password)
@@ -409,6 +409,10 @@ async def login(
         )
         await db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=INVALID_LOGIN_MSG)
+
+    if user.locked_until and user.locked_until <= now:
+        user.failed_login_count = 0
+        user.locked_until = None
 
     if user.locked_until and user.locked_until > now:
         dummy_verify(payload.password)
@@ -1025,7 +1029,7 @@ async def reset_password(
             select(AuthToken).where(
                 AuthToken.token_hash == hash_token(payload.token),
                 AuthToken.purpose == AuthTokenPurpose.RESET_PASSWORD,
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
 

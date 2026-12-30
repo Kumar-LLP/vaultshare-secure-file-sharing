@@ -1,3 +1,5 @@
+import { Link } from "react-router-dom";
+import { verifiedDownload } from "../lib/download";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
 import {
   Check,
@@ -107,6 +109,9 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
       let savedKey: { filename: string; key: string; iv: string } | null = null;
 
       if (useE2ee && !replaceFileId) {
+        if (file.name.toLowerCase().endsWith(".enc")) {
+          throw new Error("This file already ends in .enc. Use Decrypt .enc file or choose the original document.");
+        }
         const enc = await encryptFileInBrowser(file);
         body = enc.ciphertext;
         isE2ee = true;
@@ -146,7 +151,7 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
     e.preventDefault();
     setDragging(false);
     const f = e.dataTransfer.files?.[0];
-    if (f) void performUpload(f);
+    if (f && !uploading) void performUpload(f);
   };
 
   const onCreateFolder = async (e: FormEvent) => {
@@ -178,7 +183,7 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
         }
         throw new Error(msg);
       }
-      const blob = await res.blob();
+      const { blob } = await verifiedDownload(res);
       const objUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = objUrl;
@@ -193,6 +198,7 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
   };
 
   const onTrashOrDelete = async (file: FileItem, permanent = false) => {
+    if (permanent && !window.confirm(`Permanently delete "${file.filename}" and all its versions?`)) return;
     try {
       const res = await apiRequest<{ message: string }>(
         `/api/v1/files/${file.id}${permanent ? "?permanent=true" : ""}`,
@@ -219,6 +225,7 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
   };
 
   const onEmptyTrash = async () => {
+    if (!window.confirm("Permanently delete every file in Trash, including files hidden by filters?")) return;
     try {
       const res = await apiRequest<{ message: string }>("/api/v1/files/trash/empty", {
         method: "DELETE",
@@ -255,14 +262,15 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
           <h1 className="text-2xl font-bold tracking-tight">{title}</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {scope === "mine"
-              ? "Files are virus-scanned in memory and streaming-encrypted with AES-256-GCM."
+              ? "Standard uploads are scanned and encrypted. Browser-encrypted uploads skip scanning."
               : scope === "shared"
               ? "Files explicitly shared with you or your teams."
               : "Deleted files are automatically purged after the retention period."}
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-3">
+          {scope !== "trash" && <Link className="text-xs font-semibold underline" to="/decrypt">Decrypt .enc file</Link>}
           {scope === "mine" && (
             <button
               type="button"
@@ -374,7 +382,7 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
 
           <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 flex flex-col">
             <div className="text-xs font-semibold text-slate-600 dark:text-slate-300 mb-2">
-              Storage Breakdown
+              Storage including versions and trash
             </div>
             {chartData.length === 0 ? (
               <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
@@ -553,6 +561,7 @@ export function FilesPage({ scope }: { scope: "mine" | "shared" | "trash" }) {
                               </button>
                               <button
                                 type="button"
+                                hidden={!f.permissions.can_download}
                                 title="Create temporary link"
                                 onClick={() => setLinkTarget(f)}
                                 className="rounded-lg p-1.5 hover:bg-slate-200/70 dark:hover:bg-slate-700"
@@ -677,7 +686,7 @@ function ShareModal({ file, onClose }: { file: FileItem; onClose: () => void }) 
   const [teams, setTeams] = useState<TeamItem[]>([]);
   const [subjectType, setSubjectType] = useState<"user" | "team">("user");
   const [subjectId, setSubjectId] = useState("");
-  const [canDownload, setCanDownload] = useState(true);
+  const [canDownload, setCanDownload] = useState(file.permissions.can_download);
   const [canEdit, setCanEdit] = useState(false);
   const [canShare, setCanShare] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -725,8 +734,13 @@ function ShareModal({ file, onClose }: { file: FileItem; onClose: () => void }) 
   };
 
   const onRevoke = async (permId: string) => {
-    await apiRequest(`/api/v1/files/${file.id}/shares/${permId}`, { method: "DELETE" });
-    await load();
+    setErr(null);
+    try {
+      await apiRequest(`/api/v1/files/${file.id}/shares/${permId}`, { method: "DELETE" });
+      await load();
+    } catch (error) {
+      setErr(error instanceof ApiError ? error.message : "Could not revoke access.");
+    }
   };
 
   return (
@@ -747,10 +761,11 @@ function ShareModal({ file, onClose }: { file: FileItem; onClose: () => void }) 
               <option value="team">Team</option>
             </select>
             <select
+              aria-label="Recipient"
               value={subjectId}
               onChange={(e) => setSubjectId(e.target.value)}
               required
-              className="flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
+              className="min-w-0 flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2"
             >
               <option value="">Select {subjectType}...</option>
               {subjectType === "user"
@@ -768,10 +783,10 @@ function ShareModal({ file, onClose }: { file: FileItem; onClose: () => void }) 
           </div>
           <div className="flex flex-wrap gap-4">
             <label className="inline-flex items-center gap-1.5">
-              <input type="checkbox" checked={canDownload} onChange={(e) => setCanDownload(e.target.checked)} /> Download
+              <input type="checkbox" disabled={!file.permissions.can_download} checked={canDownload} onChange={(e) => setCanDownload(e.target.checked)} /> Download
             </label>
             <label className="inline-flex items-center gap-1.5">
-              <input type="checkbox" checked={canEdit} onChange={(e) => setCanEdit(e.target.checked)} /> Edit
+              <input type="checkbox" disabled={!file.permissions.can_edit} checked={canEdit} onChange={(e) => setCanEdit(e.target.checked)} /> Edit
             </label>
             <label className="inline-flex items-center gap-1.5">
               <input type="checkbox" checked={canShare} onChange={(e) => setCanShare(e.target.checked)} /> Share
@@ -972,7 +987,8 @@ function VersionsModal({
   return (
     <Modal open onClose={onClose} title={`Versions — ${file.filename}`}>
       <div className="space-y-4 text-xs">
-        {file.permissions.can_edit && (
+        {file.is_e2ee && <p>Upload encrypted revisions as separate files. Keep each key and IV with the matching revision.</p>}
+        {file.permissions.can_edit && !file.is_e2ee && (
           <div>
             <input
               ref={inputRef}

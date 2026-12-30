@@ -9,11 +9,12 @@ Plaintext NEVER touches disk:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import os
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -237,12 +238,12 @@ def verify_encrypted_blob_integrity(
     return blob_path, dek_handle, blob_aad
 
 
-async def iter_decrypted_chunks(
+def _iter_decrypted_chunks_sync(
     blob_path: Path,
     dek_handle,
     blob_aad: bytes,
-) -> AsyncIterator[bytes]:
-    """Yield verified plaintext chunks straight from Tink decrypting stream in memory."""
+) -> Iterator[bytes]:
+    """Blocking chunk generator (intended to be driven from a worker thread)."""
     with open(blob_path, "rb") as enc_fh:
         with new_decrypting_stream(dek_handle, enc_fh, blob_aad) as dec_stream:
             while True:
@@ -252,9 +253,32 @@ async def iter_decrypted_chunks(
                 yield chunk
 
 
-def _safe_unlink(path: Path) -> None:
+async def iter_decrypted_chunks(
+    blob_path: Path,
+    dek_handle,
+    blob_aad: bytes,
+) -> AsyncIterator[bytes]:
+    """Yield verified plaintext chunks straight from Tink decrypting stream in memory.
+
+    Each 64 KB decrypt/read step runs in a worker thread so a large download never
+    blocks the asyncio event loop for other requests.
+    """
+    gen = _iter_decrypted_chunks_sync(blob_path, dek_handle, blob_aad)
+    sentinel = object()
     try:
-        if path.exists():
-            path.unlink()
+        while True:
+            chunk = await asyncio.to_thread(next, gen, sentinel)
+            if chunk is sentinel:
+                break
+            yield chunk  # type: ignore[misc]
+    finally:
+        await asyncio.to_thread(gen.close)
+
+
+def _safe_unlink(path: Path) -> bool:
+    """Delete a file if present. Returns True when the path no longer exists."""
+    try:
+        path.unlink(missing_ok=True)
+        return True
     except OSError:
-        pass
+        return False

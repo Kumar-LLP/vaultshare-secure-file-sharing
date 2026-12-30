@@ -135,12 +135,18 @@ async def list_my_links(
             .order_by(ShareLink.created_at.desc())
         )
     ).all()
+    unavailable = set()
+    for file in {record.id: record for _, record in rows}.values():
+        access = await resolve_file_access(db, auth.user, file)
+        if not (access.can_share and access.can_download) or file.status != FileStatus.AVAILABLE:
+            unavailable.add(file.id)
     now = _utcnow()
     return [
         {
             "id": str(link.id),
             "file_id": str(link.file_id),
-            "filename": _decrypt_filename(mk, frec),
+            "filename": "Unavailable file" if frec.id in unavailable else _decrypt_filename(mk, frec),
+            "is_unavailable": frec.id in unavailable,
             "label": link.label,
             "expires_at": link.expires_at.isoformat(),
             "is_expired": link.expires_at <= now,
@@ -174,7 +180,7 @@ async def create_link(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="File not found.")
 
     access = await resolve_file_access(db, auth.user, file_rec)
-    if not access.can_share:
+    if not (access.can_share and access.can_download):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to create links for this file.",
@@ -312,6 +318,10 @@ async def _load_active_link(
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="This file is no longer available.")
     if not owner.is_active:
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="This link is no longer active.")
+    creator = owner if link.created_by == owner.id else await db.get(User, link.created_by)
+    access = await resolve_file_access(db, creator, file_rec) if creator else None
+    if not access or not (access.can_share and access.can_download):
+        raise HTTPException(status_code=410, detail="This link is no longer active.")
     return link, file_rec, owner
 
 
@@ -358,8 +368,9 @@ async def request_link_email_otp(
     if not link.allowed_email:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email verification not required.")
 
+    await check_rate_limit(redis, f"publink_send:{link.id}", limit=3, window_seconds=600)
     submitted = str(payload.email).strip().lower()
-    if hmac.compare_digest(submitted, link.allowed_email.lower()):
+    if hmac.compare_digest(submitted.encode(), link.allowed_email.lower().encode()):
         otp_code = f"{secrets.randbelow(1_000_000):06d}"
         db.add(
             AuthToken(
@@ -400,6 +411,7 @@ async def download_via_public_link(
     if link.password_hash:
         if not payload.password:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Link password required.")
+        await check_rate_limit(redis, f"publink_password:{link.id}", limit=15, window_seconds=300)
         ok, _ = verify_password(link.password_hash, payload.password)
         if not ok:
             await record_audit(
@@ -419,6 +431,7 @@ async def download_via_public_link(
     if link.allowed_email:
         if not payload.email_otp:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Email verification code required.")
+        await check_rate_limit(redis, f"publink_code:{link.id}", limit=10, window_seconds=600)
         otp_hash = hash_token(f"{link.id}:{payload.email_otp.strip()}")
         otp_row = (
             await db.execute(
@@ -427,7 +440,7 @@ async def download_via_public_link(
                     AuthToken.purpose == AuthTokenPurpose.LINK_EMAIL_OTP,
                     AuthToken.used_at.is_(None),
                     AuthToken.expires_at > _utcnow(),
-                )
+                ).with_for_update()
             )
         ).scalar_one_or_none()
         if otp_row is None:
@@ -494,6 +507,8 @@ async def download_via_public_link(
         raise HTTPException(status_code=status.HTTP_410_GONE, detail="Download limit reached or link expired.")
 
     if otp_row is not None:
+        if otp_row.expires_at <= now:
+            raise HTTPException(status_code=401, detail="Invalid or expired email code.")
         otp_row.used_at = now
 
     filename = _decrypt_filename(mk, file_rec)

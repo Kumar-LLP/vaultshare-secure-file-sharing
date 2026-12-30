@@ -3,7 +3,7 @@
  *
  * Limits clearly communicated to the user in the UI:
  * - The server only receives ciphertext, so ClamAV CANNOT scan E2EE files for malware.
- * - The random decryption key stays in the URL `#fragment` (never sent to the server).
+ * - The random key is shown once and must be delivered separately by the sender.
  * - Losing the key means permanent, unrecoverable data loss.
  */
 

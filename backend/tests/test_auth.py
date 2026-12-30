@@ -326,3 +326,27 @@ async def test_forgot_reset_password_and_lockout_and_audit_chain(
         chain = await verify_audit_chain(db)
         assert chain["valid"] is True, f"Audit chain broken: {chain}"
         assert chain["checked"] >= 5
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_rejections_do_not_extend_window():
+    from fastapi import HTTPException
+    from redis.asyncio import from_url
+    from app.core.rate_limit import check_rate_limit
+
+    bucket = f"test:{uuid.uuid4()}"
+    key = f"rl:{bucket}"
+    async with from_url(get_settings().redis_url) as redis:
+        seconds, _ = await redis.time()
+        await redis.zadd(key, {"previous": seconds - 45})
+        try:
+            for _ in range(3):
+                with pytest.raises(HTTPException) as blocked:
+                    await check_rate_limit(redis, bucket, limit=1, window_seconds=60)
+                assert blocked.value.status_code == 429
+                assert 1 <= int(blocked.value.headers["Retry-After"]) <= 15
+            assert await redis.zcard(key) == 1
+            await redis.zadd(key, {"previous": seconds - 61})
+            await check_rate_limit(redis, bucket, limit=1, window_seconds=60)
+        finally:
+            await redis.delete(key)

@@ -1,3 +1,4 @@
+import { Modal } from "../components/Modal";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Ban, Plus, Trash2, Users } from "lucide-react";
 import { ApiError, apiRequest, type DirectoryUser, type ShareLinkItem, type TeamItem } from "../api/client";
@@ -8,11 +9,20 @@ export function MyLinksPage() {
   const [links, setLinks] = useState<ShareLinkItem[]>([]);
   const [err, setErr] = useState<string | null>(null);
 
+  const [query, setQuery] = useState("");
+  const [filter, setFilter] = useState("All links");
+  const [pending, setPending] = useState<ShareLinkItem | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+
   const load = useCallback(async () => {
     try {
+      setErr(null);
       setLinks(await apiRequest<ShareLinkItem[]>("/api/v1/links"));
     } catch (e) {
       setErr(e instanceof ApiError ? e.message : "Failed to load links.");
+    } finally {
+      setLoading(false);
     }
   }, []);
 
@@ -20,20 +30,64 @@ export function MyLinksPage() {
     void load();
   }, [load]);
 
-  const onRevoke = async (id: string) => {
-    await apiRequest(`/api/v1/links/${id}`, { method: "DELETE" });
-    await load();
+  const onRevoke = async () => {
+    if (!pending || busy) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await apiRequest(`/api/v1/links/${pending.id}`, { method: "DELETE" });
+      setLinks(prev => prev.map(link => link.id === pending.id ? { ...link, is_revoked: true } : link));
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : "Could not revoke the link. Refresh to check its status.");
+    } finally {
+      setBusy(false);
+      setPending(null);
+    }
   };
+
+  const active = (l: ShareLinkItem) => !l.is_revoked && !l.is_expired && !l.is_exhausted && !l.is_unavailable;
+  const groups: Record<string, (link: ShareLinkItem) => boolean> = {
+    "All links": () => true,
+    Active: active,
+    "Token only": l => active(l) && !l.has_password && !l.allowed_email,
+    "Expires in 24h": l => active(l) && Date.parse(l.expires_at) <= Date.now() + 86400000,
+    Inactive: l => !active(l),
+  };
+  const visible = links.filter(groups[filter]).filter(link =>
+    [link.filename, link.label, link.allowed_email].join(" ").toLowerCase().includes(query.trim().toLowerCase())
+  );
 
   return (
     <div className="space-y-5">
       <div>
         <h1 className="text-2xl font-bold tracking-tight">My Temporary Links</h1>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Raw tokens are never stored; only SHA-256 hashes exist in the database.
+          Review who can download your files. Anyone with a token-only link can use it while it remains active.
         </p>
       </div>
-      {err && <div className="rounded-xl bg-red-500/10 p-3 text-xs text-red-500">{err}</div>}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+        {Object.entries(groups).map(([name, matches]) => (
+          <button key={name} aria-pressed={filter === name} onClick={() => setFilter(name)}
+            className="rounded-2xl border border-slate-200 dark:border-slate-800 px-4 py-3 text-left text-xs hover:border-emerald-500 aria-pressed:border-emerald-500 aria-pressed:bg-emerald-500/10">
+            {name}
+            <span className="block mt-1 text-2xl font-semibold tabular-nums">{loading ? "..." : links.filter(matches).length}</span>
+          </button>
+        ))}
+      </div>
+      <div className="flex gap-3">
+        <input type="search" aria-label="Search links" placeholder="Search files, labels or recipients"
+          value={query} onChange={e => setQuery(e.target.value)}
+          className="min-w-0 flex-1 rounded-xl border border-slate-300 dark:border-slate-700 bg-transparent p-3 text-sm" />
+        <button className="px-3 text-sm font-medium" disabled={busy || loading} onClick={() => { setLoading(true); void load(); }}>Refresh</button>
+      </div>
+      <Modal open={!!pending} title="Revoke this link?" onClose={() => { if (!busy) setPending(null); }}>
+        <p className="text-sm break-words">Recipients will lose access to <strong>{pending?.filename}</strong> through this link. This cannot be undone.</p>
+        <div className="mt-5 flex justify-end gap-4 text-sm">
+          <button disabled={busy} onClick={() => setPending(null)}>Cancel</button>
+          <button disabled={busy} onClick={() => void onRevoke()} className="rounded-xl bg-red-600 text-white px-4 py-2">{busy ? "Revoking..." : "Revoke link"}</button>
+        </div>
+      </Modal>
+      {err && <div role="alert" className="rounded-xl bg-red-500/10 p-3 text-xs text-red-500">{err}</div>}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-x-auto">
         <table className="w-full text-left text-xs">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
@@ -47,18 +101,18 @@ export function MyLinksPage() {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {links.length === 0 ? (
-              <tr><td colSpan={6} className="px-4 py-10 text-center text-slate-400">No links created yet.</td></tr>
+            {visible.length === 0 ? (
+              <tr><td colSpan={6} className="px-4 py-10 text-center text-slate-400">{loading ? "Loading links..." : err ? "Refresh to try again." : links.length ? "No matching links." : "Create a temporary link from My Files."}</td></tr>
             ) : (
-              links.map((l) => {
-                const inactive = l.is_revoked || l.is_expired || l.is_exhausted;
+              visible.map((l) => {
+                const inactive = !active(l);
                 const badge = l.is_revoked
                   ? "Revoked"
                   : l.is_expired
                   ? "Expired"
                   : l.is_exhausted
                   ? "Limit reached"
-                  : "Active";
+                  : l.is_unavailable ? "Unavailable" : "Active";
                 return (
                   <tr key={l.id}>
                     <td className="px-4 py-3">
@@ -78,6 +132,7 @@ export function MyLinksPage() {
                     </td>
                     <td className="px-4 py-3">
                       {l.download_count} / {l.max_downloads ?? "∞"}
+                      {l.last_accessed_at && <div className="mt-1 text-[11px] text-slate-500">Last used {formatDate(l.last_accessed_at)}</div>}
                     </td>
                     <td className="px-4 py-3 text-slate-500">
                       {[l.has_password && "Password", l.allowed_email && `Email (${l.allowed_email})`]
@@ -89,7 +144,7 @@ export function MyLinksPage() {
                       {!l.is_revoked && (
                         <button
                           type="button"
-                          onClick={() => void onRevoke(l.id)}
+                          onClick={() => setPending(l)} disabled={busy || loading}
                           className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-red-500 hover:bg-red-500/10"
                         >
                           <Ban className="h-3.5 w-3.5" /> Revoke

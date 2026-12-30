@@ -7,7 +7,7 @@
 
 export class ApiError extends Error {
   status: number;
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, readonly retryAfter = 0) {
     super(message);
     this.status = status;
   }
@@ -55,7 +55,7 @@ export async function apiRequest<T>(path: string, opts: RequestOpts = {}): Promi
     } catch {
       // ignore non-JSON body
     }
-    throw new ApiError(detail, res.status);
+    throw new ApiError(detail, res.status, Number(res.headers.get("Retry-After")) || 0);
   }
 
   const ct = res.headers.get("content-type") || "";
@@ -220,6 +220,7 @@ export interface ShareLinkItem {
   is_expired: boolean;
   is_revoked: boolean;
   is_exhausted?: boolean;
+  is_unavailable?: boolean;
   download_count: number;
   max_downloads: number | null;
   has_password: boolean;

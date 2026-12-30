@@ -5,7 +5,7 @@ import { useAuth } from "../contexts/AuthContext";
 import { formatDate } from "../lib/format";
 
 export function SettingsPage() {
-  const { user, refreshUser, logout } = useAuth();
+  const { user, refreshUser, setUser } = useAuth();
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -17,12 +17,16 @@ export function SettingsPage() {
   const [totpCode, setTotpCode] = useState("");
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
 
+  const reportError = (error: unknown) => {
+    setErr(error instanceof ApiError ? error.message : "Could not complete the request. Try again.");
+  };
+
   const loadSessions = useCallback(async () => {
     setSessions(await apiRequest<SessionItem[]>("/api/v1/auth/sessions"));
   }, []);
 
   useEffect(() => {
-    void loadSessions();
+    void loadSessions().catch(reportError);
   }, [loadSessions]);
 
   const onChangePassword = async (e: FormEvent) => {
@@ -77,7 +81,7 @@ export function SettingsPage() {
 
   const logoutAll = async () => {
     await apiRequest("/api/v1/auth/logout-all", { method: "POST" });
-    await logout();
+    setUser(null);
   };
 
   return (
@@ -135,7 +139,7 @@ export function SettingsPage() {
         {!user?.totp_enabled && !qrSvg && (
           <button
             type="button"
-            onClick={() => void start2fa()}
+            onClick={() => void start2fa().catch(reportError)}
             className="rounded-xl bg-emerald-600 px-4 py-2 font-semibold text-white"
           >
             Enable 2FA
@@ -186,7 +190,7 @@ export function SettingsPage() {
           </div>
           <button
             type="button"
-            onClick={() => void logoutAll()}
+            onClick={() => void logoutAll().catch(reportError)}
             className="inline-flex items-center gap-1 rounded-xl border border-red-300 dark:border-red-500/40 px-3 py-1.5 text-red-600 dark:text-red-400 font-semibold hover:bg-red-500/10"
           >
             <LogOut className="h-3.5 w-3.5" /> Log out all devices
@@ -212,7 +216,7 @@ export function SettingsPage() {
               {!s.is_current && (
                 <button
                   type="button"
-                  onClick={() => void revokeSession(s.id)}
+                  onClick={() => void revokeSession(s.id).catch(reportError)}
                   className="text-red-500 hover:underline shrink-0"
                 >
                   Revoke

@@ -1,8 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import type { ReactNode } from "react";
+import { lazy, Suspense, type ReactNode } from "react";
 import { AppShell } from "./components/AppShell";
 import { AuthProvider, useAuth } from "./contexts/AuthContext";
-import { AdminPage, AuditLogsPage } from "./pages/AdminAndAuditPages";
 import {
   ForgotPasswordPage,
   LoginPage,
@@ -10,10 +9,14 @@ import {
   ResetPasswordPage,
   VerifyEmailPage,
 } from "./pages/AuthPages";
-import { FilesPage } from "./pages/FilesPage";
 import { MyLinksPage, TeamsPage } from "./pages/LinksAndTeamsPages";
+import { DecryptPage } from "./pages/DecryptPage";
 import { PublicLinkPage } from "./pages/PublicLinkPage";
 import { SettingsPage } from "./pages/SettingsPage";
+
+const FilesPage = lazy(() => import("./pages/FilesPage").then(m => ({ default: m.FilesPage })));
+const AdminPage = lazy(() => import("./pages/AdminAndAuditPages").then(m => ({ default: m.AdminPage })));
+const AuditLogsPage = lazy(() => import("./pages/AdminAndAuditPages").then(m => ({ default: m.AuditLogsPage })));
 
 function Protected({ children, roles }: { children: ReactNode; roles?: string[] }) {
   const { user, loading } = useAuth();
@@ -28,7 +31,7 @@ function Protected({ children, roles }: { children: ReactNode; roles?: string[] 
   if (roles && !roles.includes(user.role)) {
     return <Navigate to={user.role === "auditor" ? "/audit" : "/shared"} replace />;
   }
-  return <AppShell>{children}</AppShell>;
+  return <AppShell><Suspense fallback={<p role="status">Loading page...</p>}>{children}</Suspense></AppShell>;
 }
 
 function DefaultRedirect() {
@@ -50,6 +53,7 @@ export default function App() {
           <Route path="/verify-email" element={<VerifyEmailPage />} />
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
+          <Route path="/decrypt" element={<DecryptPage />} />
           <Route path="/s/:token" element={<PublicLinkPage />} />
 
           <Route path="/files" element={<Protected roles={["admin", "manager", "user"]}><FilesPage scope="mine" /></Protected>} />

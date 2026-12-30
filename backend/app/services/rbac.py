@@ -97,7 +97,10 @@ async def resolve_file_access(
     ):
         return DENY_ALL
 
-    # Owner always has full control over their own file
+    if file_rec.owner_id == user.id and user.role == UserRole.VIEWER:
+        return EffectiveFileAccess(can_view=True, can_download=True)
+
+    # Owner has full control over their own file
     if file_rec.owner_id == user.id:
         return FULL_ACCESS
 

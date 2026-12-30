@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 import uuid
 
 from fastapi import HTTPException, status
@@ -17,23 +16,32 @@ async def check_rate_limit(
     error_detail: str = "Too many requests. Please try again later.",
 ) -> None:
     """Sliding-window rate limiter using Redis sorted sets."""
-    now = time.time()
-    cutoff = now - window_seconds
-    key = f"rl:{bucket}"
-    member = f"{now}:{uuid.uuid4().hex[:8]}"
-
-    pipe = redis.pipeline(transaction=True)
-    pipe.zremrangebyscore(key, 0, cutoff)
-    pipe.zadd(key, {member: now})
-    pipe.zcard(key)
-    pipe.expire(key, window_seconds + 5)
-    _, _, count, _ = await pipe.execute()
-
-    if int(count) > limit:
+    # Admit only successful reservations. Rejected attempts must not extend
+    # the wait or grow the sorted set indefinitely. Use the Redis server clock.
+    retry_ms = await redis.eval(
+        """
+        local stamp = redis.call('TIME')
+        local now = stamp[1] + stamp[2] / 1000000
+        local window = tonumber(ARGV[1])
+        local limit = tonumber(ARGV[2])
+        local key = KEYS[1]
+        redis.call('ZREMRANGEBYSCORE', key, '-inf', now - window)
+        local count = redis.call('ZCARD', key)
+        if count >= limit then
+            local oldest = redis.call('ZRANGE', key, count-limit, count-limit, 'WITHSCORES')
+            return math.max(1, math.ceil((oldest[2] + window - now) * 1000))
+        end
+        redis.call('ZADD', key, now, ARGV[3])
+        redis.call('EXPIRE', key, window + 1)
+        return 0
+        """,
+        1, f"rl:{bucket}", window_seconds, limit, uuid.uuid4().hex,
+    )
+    if retry_ms:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=error_detail,
-            headers={"Retry-After": str(window_seconds)},
+            headers={"Retry-After": str((retry_ms + 999) // 1000)},
         )
 
 

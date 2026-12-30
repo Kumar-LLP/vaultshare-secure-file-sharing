@@ -5,6 +5,7 @@ export default defineConfig({
   timeout: 60_000,
   retries: 0,
   use: {
+    channel: process.env.CHROME_CHANNEL,
     baseURL: process.env.E2E_BASE_URL || "https://localhost",
     ignoreHTTPSErrors: true, // Local Caddy tls internal CA
     screenshot: "only-on-failure",

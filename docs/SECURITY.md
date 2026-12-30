@@ -34,3 +34,44 @@
 4. **Database Root vs Hash Chain:** The SHA-256 audit hash chain makes silent single-row tampering immediately detectable. Against an attacker with full PostgreSQL superuser access who rewrites the entire table from `seq=1`, periodically export the `head_hash` to an external immutable store.
 5. **Dual-Read Download Pass:** Pre-verifying the ciphertext stream before sending byte #1 guarantees 0-byte release on tamper/truncation, at the cost of reading the encrypted file twice (fast for our 50 MB cap).
 6. **Master Key Backup:** Encrypted backups (`scripts/backup.sh`) intentionally exclude `secrets/master_keyset.json`. Store the master key in a separate KMS, HSM, or offline password manager.
+
+## Temporary link controls
+
+Creating and using a public download link requires both sharing and download
+rights for its creator. Public requests recheck these rights. Restoring rights
+may reactivate a suspended link until expiry. Revoke the link to permanently
+disable it. The My Temporary Links filters reflect the last refresh.
+
+In addition to IP limits, each link allows three code requests and ten code
+submissions per ten minutes, plus fifteen password submissions per five
+minutes. Successful submissions count too. Recipients sharing a link share
+these limits. A code can authorize only one committed download.
+
+Both download screens require a secure browser context and compare the
+received bytes with X-File-SHA256 before saving. Preserve that header through
+any proxy. This check detects transfer mismatches and relies on the server
+for the expected digest. A slot can already be consumed if transfer fails.
+
+Run the browser helper tests with Node 24 from frontend using
+`node --test tests/download.test.mjs`. Run integration tests against disposable
+storage with fresh Redis counters. Include ClamAV for the full security suite.
+
+## Browser-encrypted downloads
+
+Save both the key and the initialization vector (IV) from the one-time
+upload dialog. Deliver them privately, separately from the download link.
+Download the .enc copy first. Select **Decrypt .enc file** in My Files or
+go to /decrypt, choose the downloaded copy and enter the matching key and
+IV. Decryption runs in the browser. A wrong key, wrong IV or damaged file
+prevents saving plaintext. The downloaded encrypted copy can be retried
+even after a one-time link expires. The server cannot scan these files
+for malware or recover lost keys. Keep each encrypted revision as a
+separate file with its own key and IV.
+
+## Quota accounting
+
+Storage usage includes every retained version, including files in Trash.
+New versions count against the owner's quota even when a collaborator
+uploads them. Standard revisions must retain the original MIME type.
+Permanent deletion releases the stored bytes. Concurrent uploads that
+cannot reserve their final size receive HTTP 413.
